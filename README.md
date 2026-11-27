@@ -1,0 +1,64 @@
+# QueueKeeper
+
+A personal bug-bounty triage agent that lives on a [Fly.io Sprite](https://fly.io/sprites) — built for Hacksgiving 2026.
+
+**Live demo:** https://queuekeeper-b63ir.sprites.app
+
+## What it does
+
+QueueKeeper works a bug-bounty program queue the way a disciplined hunter does — one surface at a time — and triages candidate findings through a **definitional gate before any duplicate check**:
+
+- A **bug** is a failure to meet requirements or specifications (ISO/IEC/IEEE 24765).
+- A **vulnerability** is a weakness exploitable or triggerable by a threat source (NIST).
+- Documented intended behaviour is therefore **not a bug**, however real its impact — and a PoC that only works while impersonating a privileged role proves nothing.
+
+Paste a candidate (plus the documentation excerpt it supposedly violates) and the agent returns an explainable verdict with a gate score:
+
+| Verdict | Meaning |
+|---|---|
+| `PASS — TO POC GATE` | Defect-shaped: deviates from spec, reachable unprivileged. Build a local/fork PoC with controls. |
+| `REJECT — NOT A BUG` | Behaviour matches its own documentation. |
+| `REJECT — INVALID POC PREMISE` | Reproduction assumes privileged access an attacker cannot obtain. |
+| `REJECT — OUT OF SCOPE` | Candidate sits outside the program's structured scope. |
+| `FLAG — …` | Not enough evidence to classify; the gate says exactly what is missing. |
+
+Every verdict is checked against a **pattern memory** seeded from real, anonymised closures (known-issue matches, design choices, configuration observations), written to a downloadable Markdown triage report, and the program queue persists on the Sprite's disk between sessions.
+
+## Sprites connectors
+
+Zero API keys live on the box. At runtime the agent discovers connectors through the Sprites gateway (`GET https://api.sprites.dev/v1/gateway/list`, from inside the Sprite):
+
+- **OpenRouter (managed connector)** — connected. Used only to *narrate* a verdict; the gate decision itself never depends on an LLM. If the connection has no prepaid credit, the gateway's error is surfaced verbatim in the UI instead of being hidden.
+- **Tavily** — adapter implemented (`/extract` for program pages). Falls back to a direct fetch when no Tavily connection is present.
+- Connector status is shown live on the home page: 57 providers are available to this Sprite's organisation.
+
+## Architecture
+
+Single Sprite, single dependency-free Node.js service (`server.js`, managed as a Sprite service on port 8080):
+
+```
+Public Sprite URL
+  └─ Node service
+       ├─ Definitional gate (deterministic signal analysis + pattern memory)
+       ├─ Gateway discovery → connector adapters (OpenRouter live, Tavily ready)
+       ├─ Program-page extraction (connector or direct fallback)
+       └─ Persistent state on the Sprite disk: queue, verdict history, reports
+```
+
+## Run it
+
+On any Sprite (or any Linux box with Node ≥ 18):
+
+```bash
+node server.js          # PORT env optional, default 8080
+```
+
+On a Sprite, register it as the HTTP service so it wakes on request:
+
+```bash
+sprite-env services create queuekeeper --cmd node --args server.js --http-port 8080
+```
+
+## Why an agent that says no?
+
+Most agents demo what they can *do*. A bounty hunter's scarcest skill is knowing what **not** to file: every documented-behaviour "finding" burned on a real program costs reputation, time, and sometimes a submission fee. QueueKeeper encodes that judgement — research, gate, memory — in an agent that lives on its own little computer and keeps the queue honest.

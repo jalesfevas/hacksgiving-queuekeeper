@@ -1,0 +1,1 @@
+{"description":"A personal bug-bounty triage agent living on a Fly.io Sprite. Works a program queue one surface at a time, applies the definitional gate before the duplicate check, and refuses to call documented behaviour a bug.","engines":{"node":">=18"},"license":"MIT","main":"server.js","name":"queuekeeper","scripts":{"start":"node server.js"},"version":"1.0.0"}

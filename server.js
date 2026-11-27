@@ -1,0 +1,492 @@
+'use strict';
+/*
+ * QueueKeeper — a personal bug-bounty triage agent living on a Fly.io Sprite.
+ *
+ * It triages bounty programs and candidate findings the way a disciplined
+ * hunter does: research -> definitional gate -> duplicate/pattern memory ->
+ * verdict. Its signature move is saying NO: documented intended behaviour is
+ * not a bug (ISO/IEC/IEEE 24765 bug = failure to meet requirements;
+ * NIST vulnerability = weakness exploitable by a threat source), and a PoC
+ * that assumes privileged access proves nothing.
+ *
+ * Connectors: the agent discovers Sprites connectors at runtime through the
+ * gateway list endpoint (no keys ever live on this box). Every connector is
+ * an adapter with a local fallback, so a missing/unfunded connector degrades
+ * the agent, never kills it.
+ */
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+
+const PORT = process.env.PORT || 8080;
+const DATA_DIR = path.join(__dirname, 'data');
+const STATE_FILE = path.join(DATA_DIR, 'state.json');
+const REPORTS_DIR = path.join(DATA_DIR, 'reports');
+const GATEWAY = 'https://api.sprites.dev/v1/gateway';
+
+fs.mkdirSync(REPORTS_DIR, { recursive: true });
+
+/* ------------------------------------------------------------------ state */
+const SEED_PATTERNS = [
+  {
+    id: 'seed-known-issue-yield',
+    title: 'Keeper claims unclaimed staking yield after the claim period ends',
+    keywords: ['yield', 'unclaimed', 'keeper', 'staking', 'claim', 'period'],
+    outcome: 'Closed — matched a known issue',
+    lesson: 'Read the program known-issue list before filing. If the program text expressly reserves the impact, the duplicate gate can still close it — price that risk in before building the PoC.',
+  },
+  {
+    id: 'seed-config-observation',
+    title: 'Live protocol parameter matches its own documented specification but looks aggressive',
+    keywords: ['parameter', 'configuration', 'governance', 'specification', 'documented', 'value'],
+    outcome: 'Not filed — not a bug',
+    lesson: 'A proven live state whose mechanism matches its documented specification is a configuration observation, not a defect. The remedy is privileged, so there is no threat-source exploit.',
+  },
+  {
+    id: 'seed-documented-fee',
+    title: 'Fee rounding favours the protocol exactly as the whitepaper describes',
+    keywords: ['fee', 'rounding', 'whitepaper', 'documented', 'favours', 'protocol'],
+    outcome: 'Not a bug — documented intended behaviour',
+    lesson: 'Documented intended behaviour fails the definitional gate before any duplicate check. Impact does not convert documentation into a defect.',
+  },
+  {
+    id: 'seed-privileged-poc',
+    title: 'Finding only reproduces while impersonating a privileged role',
+    keywords: ['impersonating', 'privileged', 'role', 'mint', 'admin', 'attacker', 'assume'],
+    outcome: 'Invalid — PoC assumes access the attacker cannot obtain',
+    lesson: 'If the reproduction needs a privileged role, the threat source cannot trigger it. Rebuild the PoC from an unprivileged account or drop the candidate.',
+  },
+  {
+    id: 'seed-design-choice',
+    title: 'Mechanism works as the team designed it; reporter disagrees with the design',
+    keywords: ['design', 'choice', 'mechanism', 'intended', 'team', 'behaviour'],
+    outcome: 'Closed — design choice',
+    lesson: 'A design choice the docs describe is the specification. Disagreeing with it is a feature request, not a vulnerability.',
+  },
+];
+
+function loadState() {
+  try {
+    const s = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+    if (!Array.isArray(s.queue)) s.queue = [];
+    if (!Array.isArray(s.verdicts)) s.verdicts = [];
+    return s;
+  } catch {
+    return { queue: [], verdicts: [] };
+  }
+}
+function saveState(s) {
+  fs.writeFileSync(STATE_FILE, JSON.stringify(s, null, 2));
+}
+
+/* ------------------------------------------------------- definitional gate */
+const SIGNALS = {
+  documented: [
+    'documented', 'intended behaviour', 'intended behavior', 'by design',
+    'whitepaper states', 'docs state', 'documentation states', 'as designed',
+    'expected behaviour', 'expected behavior', 'specification describes',
+    'according to the docs', 'according to the documentation',
+  ],
+  privileged: [
+    'privileged role', 'impersonat', 'assume the attacker has', 'with mint role',
+    'with the mint role', 'admin key', 'compromised owner', 'using the owner account',
+    'as the admin', 'attacker controls the admin', 'attacker is the admin',
+    'requires the attacker to be', 'must already control',
+  ],
+  reachability: [
+    'anyone can', 'unauthorized', 'unauthorised', 'without permission',
+    'unprivileged', 'publicly callable', 'any user can', 'any account can',
+  ],
+  defect: [
+    'overflow', 'underflow', 'reentrancy', 're-entrancy', 'missing check',
+    'no access control', 'anyone can', 'unauthorized', 'unauthorised', 'bypass',
+    'deviates from', 'contrary to the documentation', 'contrary to the docs',
+    'inconsistent with', 'spec says', 'documentation says the opposite',
+    'fails to check', 'does not check', 'does not validate', 'race condition',
+    'unprivileged', 'without permission', 'publicly callable',
+  ],
+  scope: ['out of scope', 'not in scope', 'different chain', 'not listed in the scope'],
+};
+
+function findSignals(text, list) {
+  const t = ' ' + text.toLowerCase() + ' ';
+  return list.filter((p) => t.includes(p));
+}
+
+function tokens(text) {
+  return new Set(
+    text.toLowerCase().replace(/[^a-z0-9 ]/g, ' ').split(/\s+/).filter((w) => w.length > 3)
+  );
+}
+function memoryMatch(candidateText) {
+  const ct = tokens(candidateText);
+  let best = null;
+  for (const p of SEED_PATTERNS) {
+    const pk = new Set(p.keywords);
+    const inter = [...pk].filter((k) => ct.has(k)).length;
+    const score = inter / Math.max(pk.size, 1);
+    if (!best || score > best.score) best = { pattern: p, score: Math.round(score * 100) / 100 };
+  }
+  return best && best.score >= 0.3 ? best : null;
+}
+
+function triage({ program, title, description, docs }) {
+  const text = `${title}\n${description}\n${docs || ''}`;
+  const found = {
+    documented: findSignals(text, SIGNALS.documented),
+    privileged: findSignals(text, SIGNALS.privileged),
+    defect: findSignals(text, SIGNALS.defect),
+    scope: findSignals(text, SIGNALS.scope),
+  };
+  found.reachability = findSignals(text, SIGNALS.reachability);
+  const reasons = [];
+  let verdict, score;
+
+  if (found.scope.length) {
+    verdict = 'REJECT — OUT OF SCOPE';
+    score = 5;
+    reasons.push(`Scope signal found: "${found.scope[0]}". A finding outside the structured scope risks an out-of-scope closure regardless of substance.`);
+  } else if (found.privileged.length && found.reachability.length === 0) {
+    verdict = 'REJECT — INVALID POC PREMISE';
+    score = 10;
+    reasons.push(`Privileged-access signal found: "${found.privileged[0]}". A vulnerability must be exploitable or triggerable by a threat source (NIST); a PoC that assumes a privileged role proves nothing about an unprivileged attacker.`);
+  } else if (found.documented.length && found.defect.length === 0) {
+    verdict = 'REJECT — NOT A BUG';
+    score = 15;
+    reasons.push(`Documented-behaviour signal found: "${found.documented[0]}", and no defect signal contradicts the documentation. A bug is a failure to meet requirements or specifications (ISO/IEC/IEEE 24765); behaviour that matches its own documentation is not a bug, however real its impact.`);
+  } else if (found.defect.length >= 2) {
+    verdict = 'PASS — TO POC GATE';
+    score = Math.min(92, 62 + found.defect.length * 8);
+    reasons.push(`Defect signals found (${found.defect.length}): ${found.defect.map((s) => `"${s}"`).join(', ')}. The candidate is defect-shaped: behaviour appears to deviate from specification and be reachable by an unprivileged threat source. Next step is a local/fork PoC with controls — never a live-network exploit.`);
+  } else if (found.defect.length === 1) {
+    verdict = 'FLAG — NEEDS MORE EVIDENCE';
+    score = 45;
+    reasons.push(`One defect signal found: "${found.defect[0]}", but a single signal does not establish a deviation from specification. Add the spec text it deviates from, or a second independent signal.`);
+  } else {
+    verdict = 'FLAG — INSUFFICIENT EVIDENCE';
+    score = 30;
+    reasons.push('No defect, documented-behaviour, privileged-access, or scope signals found. The gate cannot classify this candidate from the text provided; paste the relevant documentation excerpt and describe exactly which requirement the behaviour fails.');
+  }
+  if (found.documented.length && found.defect.length) {
+    reasons.push(`Note: documented-behaviour signals (${found.documented.map((s) => `"${s}"`).join(', ')}) compete with the defect signals. The deciding question is whether the code deviates from what the documentation actually promises — quote both, side by side.`);
+  }
+  if (found.privileged.length && found.reachability.length) {
+    reasons.push(`Note: privileged-role phrases (${found.privileged.map((s) => `"${s}"`).join(', ')}) appear alongside unprivileged-reachability signals. The gate credits the reachability claim, but the PoC must be re-run from a fully unprivileged account before filing — if it only works with the role, this verdict collapses to REJECT — INVALID POC PREMISE.`);
+  }
+
+  const memory = memoryMatch(text);
+  if (memory) {
+    reasons.push(`Pattern memory hit (${Math.round(memory.score * 100)}% keyword overlap) — "${memory.pattern.title}" → ${memory.pattern.outcome}. Lesson: ${memory.pattern.lesson}`);
+  }
+
+  return {
+    id: 'v_' + Date.now().toString(36),
+    at: new Date().toISOString(),
+    program: program || '(unnamed program)',
+    title,
+    verdict,
+    score,
+    signals: found,
+    reasons,
+    memory: memory ? { title: memory.pattern.title, outcome: memory.pattern.outcome, score: memory.score } : null,
+  };
+}
+
+function reportMarkdown(v, input) {
+  return [
+    `# Triage report — ${v.program}`,
+    ``,
+    `Candidate: ${v.title}`,
+    `Date: ${v.at}`,
+    `Verdict: **${v.verdict}** (gate score ${v.score}/100)`,
+    ``,
+    `## Candidate as submitted`,
+    ``,
+    input.description || '',
+    input.docs ? `\nDocumentation excerpt:\n\n${input.docs}\n` : '',
+    `## Gate reasoning`,
+    ``,
+    ...v.reasons.map((r) => `- ${r}`),
+    ``,
+    `## Signals`,
+    ``,
+    `- documented: ${v.signals.documented.join(', ') || 'none'}`,
+    `- privileged: ${v.signals.privileged.join(', ') || 'none'}`,
+    `- defect: ${v.signals.defect.join(', ') || 'none'}`,
+    `- scope: ${v.signals.scope.join(', ') || 'none'}`,
+    ``,
+    `Generated by QueueKeeper, a personal agent living on a Fly.io Sprite.`,
+    `Gate definitions: bug = failure to meet requirements/specifications (ISO/IEC/IEEE 24765);`,
+    `vulnerability = weakness exploitable or triggerable by a threat source (NIST).`,
+    ``,
+  ].join('\n');
+}
+
+/* ------------------------------------------------------------- connectors */
+async function gatewayList() {
+  const r = await fetch(`${GATEWAY}/list`);
+  if (!r.ok) throw new Error(`gateway list HTTP ${r.status}`);
+  return r.json();
+}
+async function connectorStatus() {
+  try {
+    const g = await gatewayList();
+    return {
+      ok: true,
+      available: (g.available || []).length,
+      connected: (g.connections || []).map((c) => ({
+        provider: c.provider,
+        id: c.id,
+        name: c.provider_account_name || c.display_name || c.provider,
+        gateway_base_url: c.gateway_base_url || `${GATEWAY}/${c.provider}/${c.id}`,
+      })),
+    };
+  } catch (e) {
+    return { ok: false, error: String(e), available: 0, connected: [] };
+  }
+}
+function findConnection(status, provider) {
+  return status.connected.find((c) => c.provider === provider) || null;
+}
+
+/* Optional LLM narrative through the OpenRouter connector (managed).
+ * The gate verdict never depends on this; it only narrates. If the
+ * connection has no prepaid credit, the gateway error is surfaced as-is. */
+async function llmNarrate(verdictObj) {
+  const status = await connectorStatus();
+  const conn = findConnection(status, 'openrouter');
+  if (!conn) return { ok: false, error: 'No OpenRouter connector is connected to this Sprite yet.' };
+  const prompt =
+    `You are narrating a bug-bounty triage verdict for the hunter who owns this agent. ` +
+    `In 3 short sentences, explain this verdict and the single most important next action. ` +
+    `Do not change the verdict.\n\nVerdict: ${verdictObj.verdict} (score ${verdictObj.score}/100)\n` +
+    `Program: ${verdictObj.program}\nCandidate: ${verdictObj.title}\nReasons:\n- ${verdictObj.reasons.join('\n- ')}`;
+  const r = await fetch(`${conn.gateway_base_url}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      model: 'openai/gpt-4o-mini',
+      messages: [{ role: 'user', content: prompt }],
+      max_tokens: 220,
+    }),
+  });
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) return { ok: false, status: r.status, error: JSON.stringify(body).slice(0, 500) };
+  const text = body.choices?.[0]?.message?.content || '';
+  return { ok: true, text };
+}
+
+/* Program-page extraction: Tavily connector when connected, else direct. */
+async function fetchProgram(url) {
+  const status = await connectorStatus();
+  const tavily = findConnection(status, 'tavily');
+  if (tavily) {
+    const r = await fetch(`${tavily.gateway_base_url}/extract`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ urls: [url] }),
+    });
+    const body = await r.json();
+    const content = body.results?.[0]?.raw_content || '';
+    return { via: 'tavily connector', text: content.slice(0, 6000) };
+  }
+  const r = await fetch(url, { headers: { 'User-Agent': 'QueueKeeper/1.0 (personal agent on a Fly.io Sprite)' } });
+  const html = await r.text();
+  const text = html.replace(/<script[\s\S]*?<\/script>/g, ' ').replace(/<style[\s\S]*?<\/style>/g, ' ')
+    .replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+  return { via: 'direct fetch (no Tavily connector connected)', text: text.slice(0, 6000) };
+}
+
+/* ------------------------------------------------------------------- http */
+function send(res, code, type, body) {
+  res.writeHead(code, { 'Content-Type': type });
+  res.end(body);
+}
+function readBody(req) {
+  return new Promise((resolve) => {
+    let b = '';
+    req.on('data', (c) => { b += c; if (b.length > 1_000_000) req.destroy(); });
+    req.on('end', () => { try { resolve(JSON.parse(b || '{}')); } catch { resolve({}); } });
+  });
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://x');
+  try {
+    if (req.method === 'GET' && url.pathname === '/') {
+      return send(res, 200, 'text/html; charset=utf-8', UI);
+    }
+    if (req.method === 'GET' && url.pathname === '/api/connectors') {
+      return send(res, 200, 'application/json', JSON.stringify(await connectorStatus()));
+    }
+    if (req.method === 'GET' && url.pathname === '/api/state') {
+      return send(res, 200, 'application/json', JSON.stringify(loadState()));
+    }
+    if (req.method === 'GET' && url.pathname === '/api/patterns') {
+      return send(res, 200, 'application/json', JSON.stringify(SEED_PATTERNS));
+    }
+    if (req.method === 'POST' && url.pathname === '/api/fetch-program') {
+      const { url: target } = await readBody(req);
+      if (!target) return send(res, 400, 'application/json', JSON.stringify({ error: 'url required' }));
+      return send(res, 200, 'application/json', JSON.stringify(await fetchProgram(target)));
+    }
+    if (req.method === 'POST' && url.pathname === '/api/triage') {
+      const input = await readBody(req);
+      if (!input.title || !input.description) {
+        return send(res, 400, 'application/json', JSON.stringify({ error: 'title and description required' }));
+      }
+      const v = triage(input);
+      const state = loadState();
+      state.verdicts.unshift(v);
+      state.verdicts = state.verdicts.slice(0, 50);
+      saveState(state);
+      const fname = `${v.at.slice(0, 10)}-${v.id}.md`;
+      fs.writeFileSync(path.join(REPORTS_DIR, fname), reportMarkdown(v, input));
+      return send(res, 200, 'application/json', JSON.stringify({ verdict: v, report: fname }));
+    }
+    if (req.method === 'POST' && url.pathname === '/api/narrate') {
+      const { id } = await readBody(req);
+      const v = loadState().verdicts.find((x) => x.id === id);
+      if (!v) return send(res, 404, 'application/json', JSON.stringify({ error: 'verdict not found' }));
+      return send(res, 200, 'application/json', JSON.stringify(await llmNarrate(v)));
+    }
+    if (req.method === 'POST' && url.pathname === '/api/queue') {
+      const input = await readBody(req);
+      const state = loadState();
+      const item = {
+        id: 'q_' + Date.now().toString(36),
+        program: input.program || '(unnamed)',
+        url: input.url || '',
+        status: input.status || 'queued',
+        added: new Date().toISOString(),
+      };
+      state.queue.unshift(item);
+      saveState(state);
+      return send(res, 200, 'application/json', JSON.stringify(item));
+    }
+    if (req.method === 'POST' && url.pathname === '/api/queue/status') {
+      const { id, status } = await readBody(req);
+      const state = loadState();
+      const item = state.queue.find((q) => q.id === id);
+      if (!item) return send(res, 404, 'application/json', JSON.stringify({ error: 'not found' }));
+      item.status = status;
+      saveState(state);
+      return send(res, 200, 'application/json', JSON.stringify(item));
+    }
+    if (req.method === 'GET' && url.pathname.startsWith('/reports/')) {
+      const f = path.basename(url.pathname);
+      const full = path.join(REPORTS_DIR, f);
+      if (!fs.existsSync(full)) return send(res, 404, 'text/plain', 'not found');
+      return send(res, 200, 'text/markdown; charset=utf-8', fs.readFileSync(full, 'utf8'));
+    }
+    if (req.method === 'GET' && url.pathname === '/health') {
+      return send(res, 200, 'application/json', JSON.stringify({ ok: true, agent: 'QueueKeeper', host: 'Fly.io Sprite' }));
+    }
+    return send(res, 404, 'text/plain', 'not found');
+  } catch (e) {
+    return send(res, 500, 'application/json', JSON.stringify({ error: String(e) }));
+  }
+});
+
+/* --------------------------------------------------------------------- ui */
+const UI = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>QueueKeeper — bounty triage agent on a Sprite</title>
+<style>
+:root{color-scheme:dark}
+body{font-family:system-ui,sans-serif;background:#0d1117;color:#e6edf3;margin:0;padding:24px;max-width:980px;margin-inline:auto}
+h1{font-size:26px;margin:0 0 4px} .sub{color:#8b949e;margin:0 0 18px}
+.card{background:#161b22;border:1px solid #30363d;border-radius:10px;padding:16px;margin:14px 0}
+.chip{display:inline-block;border:1px solid #30363d;border-radius:999px;padding:2px 10px;margin:2px;font-size:12px;color:#c9d1d9}
+.chip.on{border-color:#238636;color:#3fb950}.chip.off{border-color:#9e6a03;color:#d29922}
+label{display:block;font-size:13px;color:#8b949e;margin:10px 0 4px}
+input,textarea,select{width:100%;box-sizing:border-box;background:#0d1117;border:1px solid #30363d;border-radius:6px;color:#e6edf3;padding:8px}
+textarea{min-height:84px}
+button{background:#238636;color:#fff;border:0;border-radius:6px;padding:9px 16px;cursor:pointer;font-weight:600}
+button.alt{background:#21262d;border:1px solid #30363d;color:#e6edf3}
+.verdict{font-size:20px;font-weight:700}.score{color:#d29922}
+.pass{color:#3fb950}.reject{color:#f85149}.flag{color:#d29922}
+li{margin:5px 0} .small{font-size:12px;color:#8b949e}
+.row{display:flex;gap:8px;flex-wrap:wrap}.row>*{flex:1}
+pre{white-space:pre-wrap;background:#0d1117;border:1px solid #30363d;border-radius:6px;padding:10px;font-size:12px}
+</style></head><body>
+<h1>🛡️ QueueKeeper</h1>
+<p class="sub">A personal bug-bounty triage agent living on a Fly.io Sprite. It works a program queue one surface at a time, applies the definitional gate <i>before</i> the duplicate check — and refuses to call documented behaviour a bug.</p>
+<div class="card"><b>Sprite status</b><div id="conn">checking connectors…</div>
+<p class="small">Zero API keys live on this box. Connectors are discovered live through the Sprites gateway; the agent adapts to whichever are connected.</p></div>
+
+<div class="card"><h3 style="margin-top:0">Triage a candidate</h3>
+<label>Program</label><input id="program" placeholder="e.g. Example Protocol — Immunefi">
+<label>Program page URL (optional — fetch its text)</label>
+<div class="row"><input id="purl" placeholder="https://…"><button class="alt" id="fetchBtn" style="flex:0 0 auto">Fetch</button></div>
+<div id="fetchNote" class="small"></div>
+<label>Candidate title</label><input id="title" placeholder="e.g. Anyone can withdraw another user’s staking yield">
+<label>What you observed (evidence, reproduction sketch)</label><textarea id="desc" placeholder="Describe the behaviour and how an unprivileged attacker triggers it…"></textarea>
+<label>Documentation / spec excerpt (what the docs promise)</label><textarea id="docs" placeholder="Paste the relevant documentation or spec text…"></textarea>
+<p><button id="triageBtn">Run the gate</button></p>
+<div id="result"></div></div>
+
+<div class="card"><h3 style="margin-top:0">Program queue</h3>
+<div class="row"><input id="qprog" placeholder="Program name"><input id="qurl" placeholder="Program URL"></div>
+<p><button class="alt" id="qadd">Add to queue</button></p>
+<ul id="queue"></ul></div>
+
+<div class="card"><h3 style="margin-top:0">Verdict history</h3><ul id="history"></ul></div>
+
+<div class="card"><h3 style="margin-top:0">Pattern memory (seeded from real closures, anonymised)</h3><ul id="patterns"></ul></div>
+
+<script>
+const $=id=>document.getElementById(id);
+async function j(u,o){const r=await fetch(u,o);return r.json()}
+function vclass(v){return v.startsWith('PASS')?'pass':v.startsWith('REJECT')?'reject':'flag'}
+async function loadConn(){
+  const c=await j('/api/connectors');
+  if(!c.ok){$('conn').innerHTML='<span class="chip off">gateway unreachable: '+c.error+'</span>';return}
+  let h='<span class="chip on">Sprite live</span><span class="chip">'+c.available+' connectors available</span>';
+  if(c.connected.length){c.connected.forEach(x=>{h+='<span class="chip on">'+x.provider+' connected</span>'})}
+  else h+='<span class="chip off">no connector connected yet</span>';
+  $('conn').innerHTML=h;
+}
+async function loadState(){
+  const s=await j('/api/state');
+  $('queue').innerHTML=s.queue.map(q=>'<li><b>'+q.program+'</b> — '+q.status+(q.url?' · <a href="'+q.url+'" target="_blank">program</a>':'')+
+   ' <select data-q="'+q.id+'"><option>queued</option><option>research</option><option>sweep</option><option>gate</option><option>filed</option><option>closed</option></select></li>').join('')||'<li class="small">queue empty</li>';
+  document.querySelectorAll('select[data-q]').forEach(sel=>{const item=s.queue.find(q=>q.id===sel.dataset.q);sel.value=item.status;
+    sel.onchange=async()=>{await j('/api/queue/status',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:sel.dataset.q,status:sel.value})});loadState()}});
+  $('history').innerHTML=s.verdicts.map(v=>'<li><span class="'+vclass(v.verdict)+'"><b>'+v.verdict+'</b></span> <span class="score">'+v.score+'/100</span> — '+v.program+': '+v.title+' <span class="small">('+v.at.slice(0,10)+')</span></li>').join('')||'<li class="small">no verdicts yet</li>';
+}
+async function loadPatterns(){
+  const p=await j('/api/patterns');
+  $('patterns').innerHTML=p.map(x=>'<li><b>'+x.title+'</b> → '+x.outcome+'<br><span class="small">'+x.lesson+'</span></li>').join('');
+}
+$('fetchBtn').onclick=async()=>{
+  const url=$('purl').value.trim(); if(!url) return;
+  $('fetchNote').textContent='fetching…';
+  const r=await j('/api/fetch-program',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url})});
+  if(r.error){$('fetchNote').textContent='error: '+r.error;return}
+  $('docs').value=r.text.slice(0,3000);
+  $('fetchNote').textContent='extracted via '+r.via+' — review the excerpt, keep only the lines that promise behaviour.';
+};
+$('triageBtn').onclick=async()=>{
+  const body={program:$('program').value,title:$('title').value,description:$('desc').value,docs:$('docs').value};
+  const r=await j('/api/triage',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  if(r.error){$('result').innerHTML='<p class="reject">'+r.error+'</p>';return}
+  const v=r.verdict;
+  $('result').innerHTML='<p class="verdict '+vclass(v.verdict)+'">'+v.verdict+' <span class="score">'+v.score+'/100</span></p>'+
+   '<ul>'+v.reasons.map(x=>'<li>'+x+'</li>').join('')+'</ul>'+
+   '<p><a href="/reports/'+r.report+'">Download triage report (.md)</a> · <button class="alt" id="narrateBtn">Narrate via OpenRouter connector</button></p><div id="narrate"></div>';
+  $('narrateBtn').onclick=async()=>{
+    $('narrate').innerHTML='<span class="small">calling the connector…</span>';
+    const n=await j('/api/narrate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:v.id})});
+    $('narrate').innerHTML=n.ok?'<pre>'+n.text+'</pre>':'<pre>Connector answered, narrative unavailable: '+n.error+'</pre>';
+  };
+  loadState();
+};
+$('qadd').onclick=async()=>{
+  await j('/api/queue',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({program:$('qprog').value,url:$('qurl').value})});
+  $('qprog').value='';$('qurl').value='';loadState();
+};
+loadConn();loadState();loadPatterns();
+</script></body></html>`;
+
+server.listen(PORT, () => console.log(`QueueKeeper listening on ${PORT}`));
