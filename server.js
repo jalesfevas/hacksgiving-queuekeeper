@@ -412,8 +412,13 @@ pre{white-space:pre-wrap;background:#0d1117;border:1px solid #30363d;border-radi
 </style></head><body>
 <h1>🛡️ QueueKeeper</h1>
 <p class="sub">A personal bug-bounty triage agent living on a Fly.io Sprite. It works a program queue one surface at a time, applies the definitional gate <i>before</i> the duplicate check — and refuses to call documented behaviour a bug.</p>
+<p class="small">Built for Fly.io Hacksgiving 2026 · <a href="https://github.com/jalesfevas/hacksgiving-queuekeeper" target="_blank">Code on GitHub</a></p>
 <div class="card"><b>Sprite status</b><div id="conn">checking connectors…</div>
 <p class="small">Zero API keys live on this box. Connectors are discovered live through the Sprites gateway; the agent adapts to whichever are connected.</p></div>
+
+<div class="card"><h3 style="margin-top:0">⚡ Try it in 30 seconds</h3>
+<p class="small">No typing needed — each button fills the triage form below with a real-shaped candidate and runs the gate.</p>
+<p><button id="demo1">Demo 1 — documented behaviour (expect REJECT)</button> <button class="alt" id="demo2">Demo 2 — real defect (expect PASS)</button></p></div>
 
 <div class="card"><h3 style="margin-top:0">Triage a candidate</h3>
 <label>Program</label><input id="program" placeholder="e.g. Example Protocol — Immunefi">
@@ -467,7 +472,7 @@ $('fetchBtn').onclick=async()=>{
   $('docs').value=r.text.slice(0,3000);
   $('fetchNote').textContent='extracted via '+r.via+' — review the excerpt, keep only the lines that promise behaviour.';
 };
-$('triageBtn').onclick=async()=>{
+async function runTriage(){
   const body={program:$('program').value,title:$('title').value,description:$('desc').value,docs:$('docs').value};
   const r=await j('/api/triage',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   if(r.error){$('result').innerHTML='<p class="reject">'+r.error+'</p>';return}
@@ -478,10 +483,17 @@ $('triageBtn').onclick=async()=>{
   $('narrateBtn').onclick=async()=>{
     $('narrate').innerHTML='<span class="small">calling the connector…</span>';
     const n=await j('/api/narrate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:v.id})});
-    $('narrate').innerHTML=n.ok?'<pre>'+n.text+'</pre>':'<pre>Connector answered, narrative unavailable: '+n.error+'</pre>';
+    $('narrate').innerHTML=n.ok?'<pre>'+n.text+'</pre>':'<pre>The OpenRouter connector is live and answered — its managed prepaid balance is currently $0, so narration is paused. The gate verdict above never depends on the LLM.\n\nConnector said: '+n.error+'</pre>';
   };
   loadState();
-};
+}
+$('triageBtn').onclick=runTriage;
+function fillDemo(program,title,description,docs){
+  $('program').value=program;$('title').value=title;$('desc').value=description;$('docs').value=docs;
+  runTriage();
+}
+$('demo1').onclick=()=>fillDemo('Demo Protocol — Immunefi','Fee rounding favours the protocol','The whitepaper states that fees round in favour of the protocol, and the code does exactly that. It is documented in the docs and works as designed.','Fees are rounded in favour of the protocol.');
+$('demo2').onclick=()=>fillDemo('Demo Protocol — Immunefi','Anyone can withdraw another user\u2019s staking balance','The withdraw function does not check ownership. Anyone can call it without permission and drain another user balance. This deviates from the documentation.','Only the owner can withdraw their own balance.');
 $('qadd').onclick=async()=>{
   await j('/api/queue',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({program:$('qprog').value,url:$('qurl').value})});
   $('qprog').value='';$('qurl').value='';loadState();

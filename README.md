@@ -4,6 +4,13 @@ A personal bug-bounty triage agent that lives on a [Fly.io Sprite](https://fly.i
 
 **Live demo:** https://queuekeeper-b63ir.sprites.app
 
+## Try it in 30 seconds
+
+No typing needed — the home page has two one-click demos that fill the triage form and run the gate:
+
+- **Demo 1 — documented behaviour:** a fee-rounding candidate whose own docs promise exactly that behaviour → `REJECT — NOT A BUG` (15/100).
+- **Demo 2 — real defect:** a withdraw function with no ownership check, against docs that promise owner-only withdrawal → `PASS — TO POC GATE` (92/100).
+
 ## What it does
 
 QueueKeeper works a bug-bounty program queue the way a disciplined hunter does — one surface at a time — and triages candidate findings through a **definitional gate before any duplicate check**:
@@ -28,7 +35,7 @@ Every verdict is checked against a **pattern memory** seeded from real, anonymis
 
 Zero API keys live on the box. At runtime the agent discovers connectors through the Sprites gateway (`GET https://api.sprites.dev/v1/gateway/list`, from inside the Sprite):
 
-- **OpenRouter (managed connector)** — connected. Used only to *narrate* a verdict; the gate decision itself never depends on an LLM. If the connection has no prepaid credit, the gateway's error is surfaced verbatim in the UI instead of being hidden.
+- **OpenRouter (managed connector)** — connected. Used only to *narrate* a verdict; the gate decision itself never depends on an LLM. If the connection has no prepaid credit, the UI says so plainly and shows the gateway's answer verbatim instead of hiding it.
 - **Tavily** — adapter implemented (`/extract` for program pages). Falls back to a direct fetch when no Tavily connection is present.
 - Connector status is shown live on the home page: 57 providers are available to this Sprite's organisation.
 
