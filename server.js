@@ -241,7 +241,9 @@ function triage({ program, title, description, docs }) {
    * the gate can test, so they baseline nothing. */
   const CONTROL_PREFIXES = ['check', 'verif', 'requir', 'enforc', 'restrict', 'limit', 'cap', 'validat', 'author', 'ensur', 'exceed', 'reject', 'deny', 'confirm', 'match', 'sign', 'approv'];
   const hasControl = (c) => [...tokens(c)].some((t) => CONTROL_PREFIXES.some((p) => t.startsWith(p)));
-  const qualifies = (c) => hasControl(c) || /\bonly\b/i.test(c) || /\b(must|shall)\s+be\s+the\b/i.test(c);
+  const qualifies = (c) => hasControl(c) ||
+    (/\bonly\b/i.test(c) && /\b(may|can|shall|must|authori\w*|permitt\w*|allow\w*)\b/i.test(c)) ||
+    /\b(must|shall)\s+be\s+the\b/i.test(c);
   /* A negated commitment is the absence of a promise, not a promise. The
    * test is structural, not a phrase list: a negator that precedes the
    * clause's control token negates the commitment ("there is no hard cap",
@@ -253,6 +255,10 @@ function triage({ program, title, description, docs }) {
   function negatedCommitment(c) {
     const words = c.toLowerCase().replace(/[^a-z0-9' ]/g, ' ').split(/\s+/).filter(Boolean);
     if (words.some((w) => w.startsWith('unlimit') || w.startsWith('uncap'))) return true;
+    /* Clause-wide negators negate wherever they stand: "the mint limit is
+     * enforced nowhere in the contract" trails the control token and still
+     * promises its absence. */
+    if (CLAUSE_NEGATORS.test(c)) return true;
     const stems = words.map(stem);
     const isCtrl = (s) => CONTROL_PREFIXES.some((p) => s.startsWith(p));
     if (!stems.some(isCtrl)) return false;
@@ -267,17 +273,32 @@ function triage({ program, title, description, docs }) {
    * clause; domain nouns do — including ones that coincidentally appear
    * inside a signal phrase ("mint" in "with mint role", "caller", "cap"). */
   const SIGNAL_VERBS = new Set(['check', 'missing', 'fails', 'bypass', 'overflow', 'underflow', 'reentrancy', 'impersonating', 'assume', 'documented', 'intended', 'unauthorized', 'unauthorised', 'unprivileged', 'deviates', 'inconsistent', 'contrary'].map(stem));
-  const commitOverlap = commitClauses.map((c) =>
-    [...tokens(c)].filter((t) => obsTokens.has(t) && !SIGNAL_VERBS.has(t) && !GENERIC.has(t)).length
-  );
-  /* One clause carrying ≥2 shared nouns is the strong form; a promise split
-   * across adjacent commitment clauses ("the cap is not merely symbolic;
-   * it is enforced on every mint") may also aggregate to ≥2 — but only
-   * commitment clauses contribute, so topical prose elsewhere in the
-   * excerpt still counts for nothing. */
-  const commitTotal = commitOverlap.reduce((a, b) => a + b, 0);
+  /* The strong form only (round 7): ≥2 distinct shared substantive tokens
+   * inside ONE qualifying clause, with at least one of them governed by the
+   * clause's control verb — within three content tokens on either side of
+   * it ("minting is capped", "checks the caller balance"). Cross-clause
+   * aggregation was tried in v3.6 and dropped: it let two unrelated clauses
+   * contribute one noun each, and even counted a single noun twice. A
+   * promise split across clauses now FLAGs and asks for a fuller excerpt —
+   * the fail-safe direction. Restriction shapes ("only…", "must be the…")
+   * carry their governance in the shape itself and waive the window test. */
+  const AUX = new Set(['be', 'been', 'is', 'are', 'was', 'were', 'has', 'have', 'had', 'do', 'does', 'did', 'it', 'its', 'this', 'that', 'these', 'those', 'and', 'or', 'as', 'at', 'of', 'to', 'in', 'on', 'for', 'by', 'with', 'from', 'any', 'all', 'each', 'every', 'not', 'no', 'never']);
+  function governedOverlap(c, sharedSet) {
+    const words = c.toLowerCase().replace(/[^a-z0-9' ]/g, ' ').split(/\s+/).filter(Boolean);
+    const content = words.map(stem).filter((s, i) => s.length >= 3 && !GENERIC.has(s) && !AUX.has(words[i]) && !MODALS.has(words[i]));
+    const ctrlAt = content.map((s, ci) => (CONTROL_PREFIXES.some((p) => s.startsWith(p)) ? ci : -1)).filter((ci) => ci >= 0);
+    if (!ctrlAt.length) return 0;
+    const near = new Set();
+    content.forEach((s, ci) => { if (sharedSet.has(s) && ctrlAt.some((cp) => Math.abs(ci - cp) <= 3)) near.add(s); });
+    return near.size;
+  }
+  const commitOverlap = commitClauses.map((c) => {
+    const sharedSet = new Set([...tokens(c)].filter((t) => obsTokens.has(t) && !SIGNAL_VERBS.has(t) && !GENERIC.has(t)));
+    if (!hasControl(c)) return sharedSet.size;
+    return governedOverlap(c, sharedSet) > 0 ? sharedSet.size : 0;
+  });
   const hasBaseline = found.defect.some((s) => DEVIATION.includes(s)) ||
-    (docTokens.size >= 3 && (commitOverlap.some((n) => n >= 2) || commitTotal >= 2));
+    (docTokens.size >= 3 && commitOverlap.some((n) => n >= 2));
   const reasons = [];
   let verdict, score;
 
