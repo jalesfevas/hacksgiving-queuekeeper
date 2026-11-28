@@ -29,7 +29,7 @@ Paste a candidate (plus the documentation excerpt it supposedly violates) and th
 | `REJECT — OUT OF SCOPE` | Candidate sits outside the program's structured scope. |
 | `FLAG — …` | Not enough evidence to classify; the gate says exactly what is missing. |
 
-How the gate reads text (v3):
+How the gate reads text:
 
 - **Word-boundary matching** — "undocumented" never matches "documented".
 - **Negation-aware** — a signal phrase inside a negated clause ("the PoC does *not* require impersonating any role") is not counted as that signal.

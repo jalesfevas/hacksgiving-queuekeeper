@@ -650,7 +650,7 @@ pre{white-space:pre-wrap;background:#0d1117;border:1px solid #30363d;border-radi
 <h1>🛡️ QueueKeeper</h1>
 <p class="sub">A personal bug-bounty triage agent living on a Fly.io Sprite. It works a program queue one surface at a time, applies the definitional gate <i>before</i> the duplicate check — and refuses to call documented behaviour a bug.</p>
 <p class="small">Built for Fly.io Hacksgiving 2026 · <a href="https://github.com/jalesfevas/hacksgiving-queuekeeper" target="_blank">Code on GitHub</a></p>
-<div class="card"><b>Sprite status</b><div id="conn"><span class="chip on">Sprite live</span><span class="chip on">OpenRouter (managed connector)</span><span class="chip">live connector status loading…</span></div>
+<div class="card"><b>Sprite status</b><div id="conn"><span class="chip on">Sprite live</span><span class="chip on">OpenRouter (managed connector) connected · $0 balance</span><span class="chip">live connector status loading…</span></div>
 <p class="small">Zero API keys live on this box. Connectors are discovered live through the Sprites gateway; the agent adapts to whichever are connected.</p></div>
 
 <div class="card"><h3 style="margin-top:0">⚡ Try it in 30 seconds</h3>
