@@ -29,7 +29,15 @@ Paste a candidate (plus the documentation excerpt it supposedly violates) and th
 | `REJECT — OUT OF SCOPE` | Candidate sits outside the program's structured scope. |
 | `FLAG — …` | Not enough evidence to classify; the gate says exactly what is missing. |
 
-Every verdict is checked against a **pattern memory** seeded from real, anonymised closures (known-issue matches, design choices, configuration observations), written to a downloadable Markdown triage report, and the program queue persists on the Sprite's disk between sessions.
+How the gate reads text (v3):
+
+- **Word-boundary matching** — "undocumented" never matches "documented".
+- **Negation-aware** — a signal phrase inside a negated clause ("the PoC does *not* require impersonating any role") is not counted as that signal.
+- **Provenance-aware** — defect and reachability signals may only come from the observation; the documentation excerpt is the comparison baseline, never defect evidence (docs describing a working control cannot incriminate it).
+- **A PASS requires a spec baseline** — defect vocabulary alone, with no documentation excerpt and no explicit deviation claim, is `FLAG — NO SPEC BASELINE`. A bug is a failure to meet a specification; without the specification there is nothing to fail.
+- **Pattern memory can demote** — every verdict is annotated with a **pattern memory** seeded from real, anonymised closures (known-issue matches, design choices, configuration observations); a strong known-issue pattern match with no spec excerpt demotes a PASS to FLAG.
+
+Every verdict is written to a downloadable Markdown triage report, and the program queue persists on the Sprite's disk between sessions.
 
 ## Sprites connectors
 
@@ -37,9 +45,21 @@ Zero API keys live on the box. At runtime the agent discovers connectors through
 
 - **OpenRouter (managed connector)** — connected. Used only to *narrate* a verdict; the gate decision itself never depends on an LLM. If the connection has no prepaid credit, the UI says so plainly and shows the gateway's answer verbatim instead of hiding it.
 - **Tavily** — adapter implemented (`/extract` for program pages). Falls back to a direct fetch when no Tavily connection is present.
-- Connector status is shown live on the home page: 57 providers are available to this Sprite's organisation.
+- Connector status is shown live on the home page. The gateway lists 57 providers for this Sprite's organisation — a listing is not a connection; only OpenRouter is connected.
 
 ## Architecture
+
+```mermaid
+flowchart LR
+    Q[Program queue] --> T[Triage candidate]
+    T --> G{Definitional gate}
+    G -->|matches its own docs| R1[REJECT — NOT A BUG]
+    G -->|privileged PoC premise| R2[REJECT — INVALID POC PREMISE]
+    G -->|defect + spec baseline| P[PASS — TO POC GATE]
+    G -->|no baseline / weak evidence| F[FLAG — evidence named]
+    G --> M[Pattern memory annotation]
+    M --> Rep[Downloadable triage report]
+```
 
 Single Sprite, single dependency-free Node.js service (`server.js`, managed as a Sprite service on port 8080):
 

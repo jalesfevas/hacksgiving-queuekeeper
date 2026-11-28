@@ -76,7 +76,9 @@ function loadState() {
   }
 }
 function saveState(s) {
-  fs.writeFileSync(STATE_FILE, JSON.stringify(s, null, 2));
+  const tmp = STATE_FILE + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(s, null, 2));
+  fs.renameSync(tmp, STATE_FILE);
 }
 
 /* ------------------------------------------------------- definitional gate */
@@ -108,21 +110,44 @@ const SIGNALS = {
   scope: ['out of scope', 'not in scope', 'different chain', 'not listed in the scope'],
 };
 
-function findSignals(text, list) {
-  const t = ' ' + text.toLowerCase() + ' ';
-  return list.filter((p) => t.includes(p));
+/* Signal matching is word-boundary aware ("undocumented" must not match
+ * "documented"), clause-scoped for negation (a privileged/documented phrase
+ * inside a negated clause — "does not require impersonating…" — is not a
+ * signal), and provenance-aware: defect/reachability/privileged signals may
+ * only come from the observation (title + description); the documentation
+ * excerpt is the comparison baseline, never defect evidence. */
+function escapeRe(s) { return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
+function phraseRe(p) {
+  if (p === 'impersonat') return /\bimpersonat\w*/i;
+  const body = p.split(/\s+/).map(escapeRe).join('\\s+');
+  return new RegExp('\\b' + body + '(?![a-z0-9])', 'i');
+}
+const NEGATED = /\b(not|no|never|cannot|can't|cant|does not|doesn't|do not|don't|isn't|aren't|wasn't|weren't)\b/i;
+function clausesOf(text) {
+  return String(text || '').split(/[.;\n]+/).map((c) => c.trim()).filter(Boolean);
+}
+function findSignals(text, list, { skipNegated = false } = {}) {
+  const hits = [];
+  for (const clause of clausesOf(text)) {
+    if (skipNegated && NEGATED.test(clause)) continue;
+    for (const p of list) {
+      if (phraseRe(p).test(clause) && !hits.includes(p)) hits.push(p);
+    }
+  }
+  return hits;
 }
 
+function stem(w) { return w.length > 4 && w.endsWith('s') ? w.slice(0, -1) : w; }
 function tokens(text) {
   return new Set(
-    text.toLowerCase().replace(/[^a-z0-9 ]/g, ' ').split(/\s+/).filter((w) => w.length > 3)
+    text.toLowerCase().replace(/[^a-z0-9 ]/g, ' ').split(/\s+/).filter((w) => w.length >= 3).map(stem)
   );
 }
 function memoryMatch(candidateText) {
   const ct = tokens(candidateText);
   let best = null;
   for (const p of SEED_PATTERNS) {
-    const pk = new Set(p.keywords);
+    const pk = new Set(p.keywords.map(stem));
     const inter = [...pk].filter((k) => ct.has(k)).length;
     const score = inter / Math.max(pk.size, 1);
     if (!best || score > best.score) best = { pattern: p, score: Math.round(score * 100) / 100 };
@@ -130,15 +155,20 @@ function memoryMatch(candidateText) {
   return best && best.score >= 0.3 ? best : null;
 }
 
+const DEVIATION = ['deviates from', 'contrary to the documentation', 'contrary to the docs', 'inconsistent with', 'spec says', 'documentation says the opposite'];
+
 function triage({ program, title, description, docs }) {
-  const text = `${title}\n${description}\n${docs || ''}`;
+  const observation = `${title}\n${description}`;
+  const docsText = docs || '';
+  const text = `${observation}\n${docsText}`;
   const found = {
-    documented: findSignals(text, SIGNALS.documented),
-    privileged: findSignals(text, SIGNALS.privileged),
-    defect: findSignals(text, SIGNALS.defect),
+    documented: findSignals(text, SIGNALS.documented, { skipNegated: true }),
+    privileged: findSignals(observation, SIGNALS.privileged, { skipNegated: true }),
+    defect: findSignals(observation, SIGNALS.defect),
     scope: findSignals(text, SIGNALS.scope),
   };
-  found.reachability = findSignals(text, SIGNALS.reachability);
+  found.reachability = findSignals(observation, SIGNALS.reachability);
+  const hasBaseline = docsText.trim().length > 0 || found.defect.some((s) => DEVIATION.includes(s));
   const reasons = [];
   let verdict, score;
 
@@ -154,10 +184,14 @@ function triage({ program, title, description, docs }) {
     verdict = 'REJECT — NOT A BUG';
     score = 15;
     reasons.push(`Documented-behaviour signal found: "${found.documented[0]}", and no defect signal contradicts the documentation. A bug is a failure to meet requirements or specifications (ISO/IEC/IEEE 24765); behaviour that matches its own documentation is not a bug, however real its impact.`);
-  } else if (found.defect.length >= 2) {
+  } else if (found.defect.length >= 2 && hasBaseline) {
     verdict = 'PASS — TO POC GATE';
     score = Math.min(92, 62 + found.defect.length * 8);
     reasons.push(`Defect signals found (${found.defect.length}): ${found.defect.map((s) => `"${s}"`).join(', ')}. The candidate is defect-shaped: behaviour appears to deviate from specification and be reachable by an unprivileged threat source. Next step is a local/fork PoC with controls — never a live-network exploit.`);
+  } else if (found.defect.length >= 2) {
+    verdict = 'FLAG — NO SPEC BASELINE';
+    score = 45;
+    reasons.push(`Defect-sounding signals found (${found.defect.length}): ${found.defect.map((s) => `"${s}"`).join(', ')} — but no specification baseline was provided. A bug is a failure to meet a specification (ISO/IEC/IEEE 24765); without the spec text it supposedly deviates from, or an explicit deviation claim, defect vocabulary alone cannot PASS this gate. Paste the documentation excerpt.`);
   } else if (found.defect.length === 1) {
     verdict = 'FLAG — NEEDS MORE EVIDENCE';
     score = 45;
@@ -177,6 +211,11 @@ function triage({ program, title, description, docs }) {
   const memory = memoryMatch(text);
   if (memory) {
     reasons.push(`Pattern memory hit (${Math.round(memory.score * 100)}% keyword overlap) — "${memory.pattern.title}" → ${memory.pattern.outcome}. Lesson: ${memory.pattern.lesson}`);
+  }
+  if (verdict.startsWith('PASS') && memory && /known issue/i.test(memory.pattern.outcome) && memory.score >= 0.75 && !docsText.trim()) {
+    verdict = 'FLAG — MATCHES KNOWN-ISSUE PATTERN';
+    score = 45;
+    reasons.push('Demoted from PASS: the candidate strongly matches a pattern that a real program closed as a known issue, and no documentation excerpt was provided to distinguish it. Check the program known-issue list and paste the spec excerpt before this can PASS.');
   }
 
   return {
@@ -261,7 +300,7 @@ async function llmNarrate(verdictObj) {
     `In 3 short sentences, explain this verdict and the single most important next action. ` +
     `Do not change the verdict.\n\nVerdict: ${verdictObj.verdict} (score ${verdictObj.score}/100)\n` +
     `Program: ${verdictObj.program}\nCandidate: ${verdictObj.title}\nReasons:\n- ${verdictObj.reasons.join('\n- ')}`;
-  const r = await fetch(`${conn.gateway_base_url}/v1/chat/completions`, {
+  const r = await fetchWithTimeout(`${conn.gateway_base_url}/v1/chat/completions`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -269,28 +308,52 @@ async function llmNarrate(verdictObj) {
       messages: [{ role: 'user', content: prompt }],
       max_tokens: 220,
     }),
-  });
+  }, 20000);
   const body = await r.json().catch(() => ({}));
   if (!r.ok) return { ok: false, status: r.status, error: JSON.stringify(body).slice(0, 500) };
   const text = body.choices?.[0]?.message?.content || '';
   return { ok: true, text };
 }
 
+async function fetchWithTimeout(url, opts = {}, ms = 10000) {
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), ms);
+  try { return await fetch(url, { ...opts, signal: ctl.signal }); }
+  finally { clearTimeout(t); }
+}
+
+/* SSRF guard for the public fetch endpoint: http/https only, and no
+ * loopback / private / link-local hostnames. (Hostname check only — it does
+ * not pin DNS, so it is a guardrail, not a proof.) */
+function assertPublicUrl(raw) {
+  const u = new URL(raw);
+  if (!/^https?:$/.test(u.protocol)) throw new Error('only http/https URLs are fetched');
+  const h = u.hostname.toLowerCase();
+  const priv = h === 'localhost' || h.endsWith('.local') || h === '::1' ||
+    /^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(h) || /^169\.254\./.test(h) || /^0\./.test(h);
+  if (priv) throw new Error('private, loopback, or link-local addresses are not fetched');
+  return u.href;
+}
+
 /* Program-page extraction: Tavily connector when connected, else direct. */
 async function fetchProgram(url) {
+  const target = assertPublicUrl(url);
   const status = await connectorStatus();
   const tavily = findConnection(status, 'tavily');
   if (tavily) {
-    const r = await fetch(`${tavily.gateway_base_url}/extract`, {
+    const r = await fetchWithTimeout(`${tavily.gateway_base_url}/extract`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ urls: [url] }),
+      body: JSON.stringify({ urls: [target] }),
     });
+    if (!r.ok) throw new Error(`tavily connector HTTP ${r.status}`);
     const body = await r.json();
     const content = body.results?.[0]?.raw_content || '';
     return { via: 'tavily connector', text: content.slice(0, 6000) };
   }
-  const r = await fetch(url, { headers: { 'User-Agent': 'QueueKeeper/1.0 (personal agent on a Fly.io Sprite)' } });
+  const r = await fetchWithTimeout(target, { headers: { 'User-Agent': 'QueueKeeper/1.0 (personal agent on a Fly.io Sprite)' } });
+  if (!r.ok) throw new Error(`fetch HTTP ${r.status}`);
   const html = await r.text();
   const text = html.replace(/<script[\s\S]*?<\/script>/g, ' ').replace(/<style[\s\S]*?<\/style>/g, ' ')
     .replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
@@ -342,6 +405,12 @@ const server = http.createServer(async (req, res) => {
       saveState(state);
       const fname = `${v.at.slice(0, 10)}-${v.id}.md`;
       fs.writeFileSync(path.join(REPORTS_DIR, fname), reportMarkdown(v, input));
+      try {
+        const files = fs.readdirSync(REPORTS_DIR)
+          .map((f) => ({ f, m: fs.statSync(path.join(REPORTS_DIR, f)).mtimeMs }))
+          .sort((a, b) => a.m - b.m);
+        while (files.length > 100) fs.unlinkSync(path.join(REPORTS_DIR, files.shift().f));
+      } catch { /* pruning is best-effort */ }
       return send(res, 200, 'application/json', JSON.stringify({ verdict: v, report: fname }));
     }
     if (req.method === 'POST' && url.pathname === '/api/narrate') {
@@ -413,12 +482,13 @@ pre{white-space:pre-wrap;background:#0d1117;border:1px solid #30363d;border-radi
 <h1>🛡️ QueueKeeper</h1>
 <p class="sub">A personal bug-bounty triage agent living on a Fly.io Sprite. It works a program queue one surface at a time, applies the definitional gate <i>before</i> the duplicate check — and refuses to call documented behaviour a bug.</p>
 <p class="small">Built for Fly.io Hacksgiving 2026 · <a href="https://github.com/jalesfevas/hacksgiving-queuekeeper" target="_blank">Code on GitHub</a></p>
-<div class="card"><b>Sprite status</b><div id="conn">checking connectors…</div>
+<div class="card"><b>Sprite status</b><div id="conn"><span class="chip on">Sprite live</span><span class="chip on">OpenRouter connected (managed)</span><span class="chip">live connector status loading…</span></div>
 <p class="small">Zero API keys live on this box. Connectors are discovered live through the Sprites gateway; the agent adapts to whichever are connected.</p></div>
 
 <div class="card"><h3 style="margin-top:0">⚡ Try it in 30 seconds</h3>
 <p class="small">No typing needed — each button fills the triage form below with a real-shaped candidate and runs the gate.</p>
-<p><button id="demo1">Demo 1 — documented behaviour (expect REJECT)</button> <button class="alt" id="demo2">Demo 2 — real defect (expect PASS)</button></p></div>
+<p><button id="demo1">Demo 1 — documented behaviour (expect REJECT)</button> <button class="alt" id="demo2">Demo 2 — real defect (expect PASS)</button></p>
+<p class="small">Expected outcomes — <span class="reject"><b>Demo 1: REJECT — NOT A BUG 15/100</b></span> (the behaviour matches its own whitepaper, so it fails the definition of a bug) · <span class="pass"><b>Demo 2: PASS — TO POC GATE 92/100</b></span> (no ownership check, against docs that promise owner-only withdrawal). Or paste your own candidate in the form below — the gate is deterministic and shows its reasoning.</p></div>
 
 <div class="card"><h3 style="margin-top:0">Triage a candidate</h3>
 <label>Program</label><input id="program" placeholder="e.g. Example Protocol — Immunefi">
@@ -442,27 +512,28 @@ pre{white-space:pre-wrap;background:#0d1117;border:1px solid #30363d;border-radi
 
 <script>
 const $=id=>document.getElementById(id);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 async function j(u,o){const r=await fetch(u,o);return r.json()}
 function vclass(v){return v.startsWith('PASS')?'pass':v.startsWith('REJECT')?'reject':'flag'}
 async function loadConn(){
   const c=await j('/api/connectors');
-  if(!c.ok){$('conn').innerHTML='<span class="chip off">gateway unreachable: '+c.error+'</span>';return}
-  let h='<span class="chip on">Sprite live</span><span class="chip">'+c.available+' connectors available</span>';
-  if(c.connected.length){c.connected.forEach(x=>{h+='<span class="chip on">'+x.provider+' connected</span>'})}
+  if(!c.ok){$('conn').innerHTML='<span class="chip off">gateway unreachable: '+esc(c.error)+'</span>';return}
+  let h='<span class="chip on">Sprite live</span><span class="chip">'+c.available+' connectors listed by gateway</span>';
+  if(c.connected.length){c.connected.forEach(x=>{h+='<span class="chip on">'+esc(x.provider)+' connected</span>'})}
   else h+='<span class="chip off">no connector connected yet</span>';
   $('conn').innerHTML=h;
 }
 async function loadState(){
   const s=await j('/api/state');
-  $('queue').innerHTML=s.queue.map(q=>'<li><b>'+q.program+'</b> — '+q.status+(q.url?' · <a href="'+q.url+'" target="_blank">program</a>':'')+
+  $('queue').innerHTML=s.queue.map(q=>'<li><b>'+esc(q.program)+'</b> — '+esc(q.status)+((q.url&&/^https?:\/\//i.test(q.url))?' · <a href="'+esc(q.url)+'" target="_blank" rel="noopener">program</a>':'')+
    ' <select data-q="'+q.id+'"><option>queued</option><option>research</option><option>sweep</option><option>gate</option><option>filed</option><option>closed</option></select></li>').join('')||'<li class="small">queue empty</li>';
   document.querySelectorAll('select[data-q]').forEach(sel=>{const item=s.queue.find(q=>q.id===sel.dataset.q);sel.value=item.status;
     sel.onchange=async()=>{await j('/api/queue/status',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:sel.dataset.q,status:sel.value})});loadState()}});
-  $('history').innerHTML=s.verdicts.map(v=>'<li><span class="'+vclass(v.verdict)+'"><b>'+v.verdict+'</b></span> <span class="score">'+v.score+'/100</span> — '+v.program+': '+v.title+' <span class="small">('+v.at.slice(0,10)+')</span></li>').join('')||'<li class="small">no verdicts yet</li>';
+  $('history').innerHTML=s.verdicts.map(v=>'<li><span class="'+vclass(v.verdict)+'"><b>'+esc(v.verdict)+'</b></span> <span class="score">'+v.score+'/100</span> — '+esc(v.program)+': '+esc(v.title)+' <span class="small">('+v.at.slice(0,10)+')</span></li>').join('')||'<li class="small">no verdicts yet</li>';
 }
 async function loadPatterns(){
   const p=await j('/api/patterns');
-  $('patterns').innerHTML=p.map(x=>'<li><b>'+x.title+'</b> → '+x.outcome+'<br><span class="small">'+x.lesson+'</span></li>').join('');
+  $('patterns').innerHTML=p.map(x=>'<li><b>'+esc(x.title)+'</b> → '+esc(x.outcome)+'<br><span class="small">'+esc(x.lesson)+'</span></li>').join('');
 }
 $('fetchBtn').onclick=async()=>{
   const url=$('purl').value.trim(); if(!url) return;
@@ -475,15 +546,15 @@ $('fetchBtn').onclick=async()=>{
 async function runTriage(){
   const body={program:$('program').value,title:$('title').value,description:$('desc').value,docs:$('docs').value};
   const r=await j('/api/triage',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-  if(r.error){$('result').innerHTML='<p class="reject">'+r.error+'</p>';return}
+  if(r.error){$('result').innerHTML='<p class="reject">'+esc(r.error)+'</p>';return}
   const v=r.verdict;
-  $('result').innerHTML='<p class="verdict '+vclass(v.verdict)+'">'+v.verdict+' <span class="score">'+v.score+'/100</span></p>'+
-   '<ul>'+v.reasons.map(x=>'<li>'+x+'</li>').join('')+'</ul>'+
+  $('result').innerHTML='<p class="verdict '+vclass(v.verdict)+'">'+esc(v.verdict)+' <span class="score">'+v.score+'/100</span></p>'+
+   '<ul>'+v.reasons.map(x=>'<li>'+esc(x)+'</li>').join('')+'</ul>'+
    '<p><a href="/reports/'+r.report+'">Download triage report (.md)</a> · <button class="alt" id="narrateBtn">Narrate via OpenRouter connector</button></p><div id="narrate"></div>';
   $('narrateBtn').onclick=async()=>{
     $('narrate').innerHTML='<span class="small">calling the connector…</span>';
     const n=await j('/api/narrate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:v.id})});
-    $('narrate').innerHTML=n.ok?'<pre>'+n.text+'</pre>':'<pre>The OpenRouter connector is live and answered — its managed prepaid balance is currently $0, so narration is paused. The gate verdict above never depends on the LLM.\n\nConnector said: '+n.error+'</pre>';
+    $('narrate').innerHTML=n.ok?'<pre>'+esc(n.text)+'</pre>':'<pre>The connector answered with an error, so no narration was produced — narration is optional, and the gate verdict above never depends on the LLM.\n\nConnector said: '+esc(n.error)+'</pre>';
   };
   loadState();
 }
