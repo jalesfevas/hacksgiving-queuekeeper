@@ -17,6 +17,7 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const dns = require('dns');
 
 const PORT = process.env.PORT || 8080;
 const DATA_DIR = path.join(__dirname, 'data');
@@ -122,22 +123,40 @@ function phraseRe(p) {
   const body = p.split(/\s+/).map(escapeRe).join('\\s+');
   return new RegExp('\\b' + body + '(?![a-z0-9])', 'i');
 }
-const NEGATED = /\b(not|no|never|nowhere|absent|cannot|can't|cant|does not|doesn't|do not|don't|isn't|aren't|wasn't|weren't)\b/i;
+const NEGATED = /\b(not|no|never|hardly|barely|scarcely|cannot|can't|cant|does not|doesn't|do not|don't|isn't|aren't|wasn't|weren't)\b/i;
+const CLAUSE_NEGATORS = /\b(nowhere|absent)\b/i;
 function clausesOf(text) {
-  return String(text || '').split(/[.;\n]+/).map((c) => c.trim()).filter(Boolean);
+  return String(text || '').split(/[.;,\n]+/).map((c) => c.trim()).filter(Boolean);
 }
+/* A signal counts as negated only when a negator precedes it inside its
+ * clause ("does not require impersonating…" negates the phrase after it;
+ * "impersonates the admin and does not need…" does not), or when the clause
+ * carries a clause-wide negator ("documented nowhere"). */
 function findSignals(text, list, { skipNegated = false } = {}) {
   const hits = [];
   for (const clause of clausesOf(text)) {
-    if (skipNegated && NEGATED.test(clause)) continue;
+    const clauseWide = skipNegated && CLAUSE_NEGATORS.test(clause);
+    const negStarts = [];
+    if (skipNegated) {
+      const re = new RegExp(NEGATED.source, 'gi');
+      let m;
+      while ((m = re.exec(clause))) negStarts.push(m.index);
+    }
     for (const p of list) {
-      if (phraseRe(p).test(clause) && !hits.includes(p)) hits.push(p);
+      const m = phraseRe(p).exec(clause);
+      if (!m) continue;
+      if (skipNegated && (clauseWide || negStarts.some((i) => i < m.index))) continue;
+      if (!hits.includes(p)) hits.push(p);
     }
   }
   return hits;
 }
 
-function stem(w) { return w.length > 4 && w.endsWith('s') ? w.slice(0, -1) : w; }
+function stem(w) {
+  if (w.length > 5 && w.endsWith('ing')) return w.slice(0, -3);
+  if (w.length > 4 && w.endsWith('s')) return w.slice(0, -1);
+  return w;
+}
 function tokens(text) {
   return new Set(
     text.toLowerCase().replace(/[^a-z0-9 ]/g, ' ').split(/\s+/).filter((w) => w.length >= 3).map(stem)
@@ -169,12 +188,16 @@ function triage({ program, title, description, docs }) {
   };
   found.reachability = findSignals(observation, SIGNALS.reachability);
   /* A baseline must be pertinent, not merely present: the excerpt must share
-   * vocabulary with the observation (or the observation must carry an
-   * explicit deviation claim), otherwise junk docs would re-enable stuffing. */
+   * substantive vocabulary with the observation — signal words and generic
+   * words do not count, so echoing the candidate's own defect words back as
+   * "docs" is not a baseline — or the observation must carry an explicit
+   * deviation claim. */
   const obsTokens = tokens(observation);
   const docTokens = tokens(docsText);
-  const overlap = [...docTokens].filter((t) => obsTokens.has(t)).length;
-  const hasBaseline = found.defect.some((s) => DEVIATION.includes(s)) || overlap >= 2;
+  const SIGNAL_WORDS = new Set(Object.values(SIGNALS).flat().flatMap((p) => p.split(/\s+/)).map(stem));
+  const GENERIC = new Set(['can', 'the', 'and', 'for', 'with', 'that', 'this', 'from', 'are', 'was', 'were', 'will', 'would', 'should', 'only', 'any', 'all', 'each', 'per', 'via', 'into', 'over', 'when', 'then', 'than']);
+  const overlap = [...docTokens].filter((t) => obsTokens.has(t) && !SIGNAL_WORDS.has(t) && !GENERIC.has(t)).length;
+  const hasBaseline = found.defect.some((s) => DEVIATION.includes(s)) || (docTokens.size >= 3 && overlap >= 2);
   const reasons = [];
   let verdict, score;
 
@@ -337,7 +360,8 @@ function assertPublicUrl(raw) {
   /* Normalise before judging: URL.hostname keeps IPv6 brackets ("[::1]")
    * and a trailing dot defeats naive localhost equality. */
   const h = u.hostname.toLowerCase().replace(/^\[/, '').replace(/\]$/, '').replace(/\.$/, '');
-  const priv = h === 'localhost' || h.endsWith('.local') || h === '::1' ||
+  const priv = h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') ||
+    h === '::1' || h === '::' ||
     h.startsWith('::ffff:') || /^fe[89ab]/.test(h) || /^f[cd]/.test(h) ||
     /^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) ||
     /^172\.(1[6-9]|2\d|3[01])\./.test(h) || /^169\.254\./.test(h) || /^0\./.test(h) ||
@@ -346,9 +370,39 @@ function assertPublicUrl(raw) {
   return u.href;
 }
 
+function isPrivateIP(ip) {
+  const h = String(ip).toLowerCase();
+  if (h.includes(':')) {
+    return h === '::1' || h === '::' || h.startsWith('::ffff:') || /^fe[89ab]/.test(h) || /^f[cd]/.test(h);
+  }
+  const p = h.split('.').map(Number);
+  if (p.length !== 4 || p.some(Number.isNaN)) return true;
+  const [a, b] = p;
+  return a === 127 || a === 10 || a === 0 || a >= 224 ||
+    (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254);
+}
+
+/* Hostname rules alone keep missing forms (round 2: IPv6 brackets; round 3:
+ * *.localhost), so the resolved addresses are checked too. The fetch still
+ * connects by hostname, so a DNS-rebinding window remains — acknowledged,
+ * not hidden. */
+async function assertFetchable(raw) {
+  const href = assertPublicUrl(raw);
+  const host = new URL(href).hostname.replace(/^\[/, '').replace(/\]$/, '');
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(host) || host.includes(':')) {
+    if (isPrivateIP(host)) throw new Error('private, loopback, or link-local addresses are not fetched');
+    return href;
+  }
+  const addrs = await dns.promises.lookup(host, { all: true }).catch(() => []);
+  if (addrs.some((a) => isPrivateIP(a.address))) {
+    throw new Error('host resolves to a private, loopback, or link-local address');
+  }
+  return href;
+}
+
 /* Program-page extraction: Tavily connector when connected, else direct. */
 async function fetchProgram(url) {
-  const target = assertPublicUrl(url);
+  const target = await assertFetchable(url);
   const status = await connectorStatus();
   const tavily = findConnection(status, 'tavily');
   if (tavily) {
