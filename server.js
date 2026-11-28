@@ -137,9 +137,13 @@ function findSignals(text, list, { skipNegated = false } = {}) {
   let carryNeg = false;
   for (const clause of clausesOf(text)) {
     const clauseWide = skipNegated && CLAUSE_NEGATORS.test(clause);
-    /* Meta-discussion about a phrase is not the phrase: "impersonating the
-     * admin is not how this works" discusses the premise, it does not use it. */
-    const meta = skipNegated && /\bis\s?n(o|')t how\b|\bnot how this\b|\bnot the way\b/i.test(clause);
+    /* Meta-discussion about a phrase is not the phrase: when a signal phrase
+     * is the subject of "…is not how this works", the sentence discusses the
+     * premise instead of using it. Suppression requires the phrase to precede
+     * the pattern with only a short noun phrase between ("impersonating the
+     * admin is not how…") and no relative pronoun — "works by impersonating
+     * the admin, which is not how the system was designed" still counts. */
+    const metaM = skipNegated ? /\bis\s?n(o|')t how\b|\bnot how this\b|\bnot the way\b/i.exec(clause) : null;
     const negStarts = [];
     if (skipNegated) {
       const re = new RegExp(NEGATED.source, 'gi');
@@ -154,6 +158,8 @@ function findSignals(text, list, { skipNegated = false } = {}) {
     for (const p of list) {
       const m = phraseRe(p).exec(clause);
       if (!m) continue;
+      const gap = metaM && m.index < metaM.index ? clause.slice(m.index + m[0].length, metaM.index) : null;
+      const meta = !!gap && gap.trim().split(/\s+/).filter(Boolean).length <= 4 && !/\b(which|that|who)\b/i.test(gap) && !gap.includes(',');
       if (skipNegated && (clauseWide || meta || effCarry || negStarts.some((i) => i < m.index))) continue;
       if (!hits.includes(p)) hits.push(p);
     }
@@ -225,11 +231,53 @@ function triage({ program, title, description, docs }) {
    * deposits; withdrawals are queued") promises nothing and baselines
    * nothing. */
   const COMMIT = /\b(must|shall|only|requir\w*|cap|capped|limit\w*|maximum|never|always|guarantee\w*|enforc\w*|verif\w*|authori[sz]\w*|permiss\w*|restrict\w*|ensur\w*|check\w*)\b/i;
-  const commitClauses = clausesOf(docsText).filter((c) => COMMIT.test(c));
-  const commitTokens = new Set(commitClauses.flatMap((c) => [...tokens(c)]));
-  const commitOverlap = [...commitTokens].filter((t) => obsTokens.has(t) && !GENERIC.has(t)).length;
+  /* Property-matching (round 6): a commitment clause must do more than
+   * contain a modal — a control verb must govern the shared nouns (check /
+   * verify / require / enforce / restrict / limit / cap / validate /
+   * authorise / ensure / exceed / reject / deny / confirm / match / sign /
+   * approve), or the clause must carry an explicit restriction shape
+   * ("only …", "must be the …"). "The admin role must rotate keys" and
+   * "the user balance must be shown" promise nothing about any property
+   * the gate can test, so they baseline nothing. */
+  const CONTROL_PREFIXES = ['check', 'verif', 'requir', 'enforc', 'restrict', 'limit', 'cap', 'validat', 'author', 'ensur', 'exceed', 'reject', 'deny', 'confirm', 'match', 'sign', 'approv'];
+  const hasControl = (c) => [...tokens(c)].some((t) => CONTROL_PREFIXES.some((p) => t.startsWith(p)));
+  const qualifies = (c) => hasControl(c) || /\bonly\b/i.test(c) || /\b(must|shall)\s+be\s+the\b/i.test(c);
+  /* A negated commitment is the absence of a promise, not a promise. The
+   * test is structural, not a phrase list: a negator that precedes the
+   * clause's control token negates the commitment ("there is no hard cap",
+   * "not subject to any cap", "the cap is not enforced") — unless the
+   * negator directly follows a modal, where it governs the action instead
+   * ("must not exceed the cap" is a real limit). */
+  const NEG_WORDS = new Set(['not', 'no', 'never', 'without', 'nowhere', 'cannot', "can't", 'cant']);
+  const MODALS = new Set(['must', 'shall', 'can', 'may', 'will', 'should', 'could']);
+  function negatedCommitment(c) {
+    const words = c.toLowerCase().replace(/[^a-z0-9' ]/g, ' ').split(/\s+/).filter(Boolean);
+    if (words.some((w) => w.startsWith('unlimit') || w.startsWith('uncap'))) return true;
+    const stems = words.map(stem);
+    const isCtrl = (s) => CONTROL_PREFIXES.some((p) => s.startsWith(p));
+    if (!stems.some(isCtrl)) return false;
+    return words.some((w, i) => NEG_WORDS.has(w) && !MODALS.has(words[i - 1] || '') && !(w === 'not' && words[i + 1] === 'only') &&
+      stems.some((s, j) => j > i && isCtrl(s)));
+  }
+  const commitClauses = clausesOf(docsText).filter((c) => COMMIT.test(c) && qualifies(c) && !negatedCommitment(c));
+  /* The overlap must live inside a commitment clause (round 5): vocabulary
+   * elsewhere in the excerpt plus a stray commitment somewhere is not a
+   * baseline. The gate's own verdict verbs ("check", "missing", "bypass",
+   * "documented"…) do not count as shared vocabulary even inside the
+   * clause; domain nouns do — including ones that coincidentally appear
+   * inside a signal phrase ("mint" in "with mint role", "caller", "cap"). */
+  const SIGNAL_VERBS = new Set(['check', 'missing', 'fails', 'bypass', 'overflow', 'underflow', 'reentrancy', 'impersonating', 'assume', 'documented', 'intended', 'unauthorized', 'unauthorised', 'unprivileged', 'deviates', 'inconsistent', 'contrary'].map(stem));
+  const commitOverlap = commitClauses.map((c) =>
+    [...tokens(c)].filter((t) => obsTokens.has(t) && !SIGNAL_VERBS.has(t) && !GENERIC.has(t)).length
+  );
+  /* One clause carrying ≥2 shared nouns is the strong form; a promise split
+   * across adjacent commitment clauses ("the cap is not merely symbolic;
+   * it is enforced on every mint") may also aggregate to ≥2 — but only
+   * commitment clauses contribute, so topical prose elsewhere in the
+   * excerpt still counts for nothing. */
+  const commitTotal = commitOverlap.reduce((a, b) => a + b, 0);
   const hasBaseline = found.defect.some((s) => DEVIATION.includes(s)) ||
-    (docTokens.size >= 3 && commitClauses.length > 0 && (overlap >= 2 || commitOverlap >= 1));
+    (docTokens.size >= 3 && (commitOverlap.some((n) => n >= 2) || commitTotal >= 2));
   const reasons = [];
   let verdict, score;
 
