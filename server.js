@@ -134,26 +134,45 @@ function clausesOf(text) {
  * carries a clause-wide negator ("documented nowhere"). */
 function findSignals(text, list, { skipNegated = false } = {}) {
   const hits = [];
+  let carryNeg = false;
   for (const clause of clausesOf(text)) {
     const clauseWide = skipNegated && CLAUSE_NEGATORS.test(clause);
+    /* Meta-discussion about a phrase is not the phrase: "impersonating the
+     * admin is not how this works" discusses the premise, it does not use it. */
+    const meta = skipNegated && /\bis\s?n(o|')t how\b|\bnot how this\b|\bnot the way\b/i.test(clause);
     const negStarts = [];
     if (skipNegated) {
       const re = new RegExp(NEGATED.source, 'gi');
       let m;
       while ((m = re.exec(clause))) negStarts.push(m.index);
     }
+    /* A clause that opens with a subject starts a new assertion: a dangling
+     * negator from the previous clause does not govern it ("this is not an
+     * error, it is documented…" — the "not" negates "error", nothing else). */
+    const newAssertion = /^(it|this|that|the|a|an|he|she|they|we|i|there)\b/i.test(clause);
+    const effCarry = carryNeg && !newAssertion;
     for (const p of list) {
       const m = phraseRe(p).exec(clause);
       if (!m) continue;
-      if (skipNegated && (clauseWide || negStarts.some((i) => i < m.index))) continue;
+      if (skipNegated && (clauseWide || meta || effCarry || negStarts.some((i) => i < m.index))) continue;
       if (!hits.includes(p)) hits.push(p);
     }
+    /* A negator with nothing after it to negate ("this is not, as the docs
+     * state, documented…") carries forward until a clause actually contains
+     * a signal phrase for it to govern, or a new assertion begins. */
+    const hasSignal = list.some((p) => phraseRe(p).test(clause));
+    carryNeg = skipNegated && !hasSignal && !newAssertion && (carryNeg || negStarts.length > 0);
   }
   return hits;
 }
 
 function stem(w) {
   if (w.length > 5 && w.endsWith('ing')) return w.slice(0, -3);
+  if (w.length > 5 && w.endsWith('ed')) {
+    let s = w.slice(0, -2);
+    if (s.length > 3 && s[s.length - 1] === s[s.length - 2] && !'aeiou'.includes(s[s.length - 1])) s = s.slice(0, -1);
+    return s;
+  }
   if (w.length > 4 && w.endsWith('s')) return w.slice(0, -1);
   return w;
 }
@@ -197,7 +216,20 @@ function triage({ program, title, description, docs }) {
   const SIGNAL_WORDS = new Set(Object.values(SIGNALS).flat().flatMap((p) => p.split(/\s+/)).map(stem));
   const GENERIC = new Set(['can', 'the', 'and', 'for', 'with', 'that', 'this', 'from', 'are', 'was', 'were', 'will', 'would', 'should', 'only', 'any', 'all', 'each', 'per', 'via', 'into', 'over', 'when', 'then', 'than']);
   const overlap = [...docTokens].filter((t) => obsTokens.has(t) && !SIGNAL_WORDS.has(t) && !GENERIC.has(t)).length;
-  const hasBaseline = found.defect.some((s) => DEVIATION.includes(s)) || (docTokens.size >= 3 && overlap >= 2);
+  /* Pertinence is commitment-shaped (round 4): shared vocabulary alone is
+   * not a baseline — the excerpt must contain a commitment clause (a modal,
+   * limit, check or permission statement: must / shall / only / capped /
+   * requires / checks / authorised …). Vocabulary shared with that clause
+   * counts even when it is a domain word like "mint": the clause is the
+   * promise the observation can violate. Neutral topical prose ("accepts
+   * deposits; withdrawals are queued") promises nothing and baselines
+   * nothing. */
+  const COMMIT = /\b(must|shall|only|requir\w*|cap|capped|limit\w*|maximum|never|always|guarantee\w*|enforc\w*|verif\w*|authori[sz]\w*|permiss\w*|restrict\w*|ensur\w*|check\w*)\b/i;
+  const commitClauses = clausesOf(docsText).filter((c) => COMMIT.test(c));
+  const commitTokens = new Set(commitClauses.flatMap((c) => [...tokens(c)]));
+  const commitOverlap = [...commitTokens].filter((t) => obsTokens.has(t) && !GENERIC.has(t)).length;
+  const hasBaseline = found.defect.some((s) => DEVIATION.includes(s)) ||
+    (docTokens.size >= 3 && commitClauses.length > 0 && (overlap >= 2 || commitOverlap >= 1));
   const reasons = [];
   let verdict, score;
 
@@ -361,6 +393,7 @@ function assertPublicUrl(raw) {
    * and a trailing dot defeats naive localhost equality. */
   const h = u.hostname.toLowerCase().replace(/^\[/, '').replace(/\]$/, '').replace(/\.$/, '');
   const priv = h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') ||
+    h === 'localhost.localdomain' || h.endsWith('.localdomain') || h.endsWith('.home.arpa') || h.endsWith('.internal') ||
     h === '::1' || h === '::' ||
     h.startsWith('::ffff:') || /^fe[89ab]/.test(h) || /^f[cd]/.test(h) ||
     /^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) ||
@@ -378,8 +411,9 @@ function isPrivateIP(ip) {
   const p = h.split('.').map(Number);
   if (p.length !== 4 || p.some(Number.isNaN)) return true;
   const [a, b] = p;
-  return a === 127 || a === 10 || a === 0 || a >= 224 ||
-    (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254);
+  return a === 127 || a === 10 || a === 0 || a >= 240 ||
+    (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254) ||
+    (a === 100 && b >= 64 && b <= 127) || (a === 198 && (b === 18 || b === 19)) || (a === 192 && b === 0);
 }
 
 /* Hostname rules alone keep missing forms (round 2: IPv6 brackets; round 3:
