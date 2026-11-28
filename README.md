@@ -43,7 +43,7 @@ Every verdict is written to a downloadable Markdown triage report, and the progr
 
 Zero API keys live on the box. At runtime the agent discovers connectors through the Sprites gateway (`GET https://api.sprites.dev/v1/gateway/list`, from inside the Sprite):
 
-- **OpenRouter (managed connector)** — connected. Used only to *narrate* a verdict; the gate decision itself never depends on an LLM. If the connection has no prepaid credit, the UI says so plainly and shows the gateway's answer verbatim instead of hiding it.
+- **OpenRouter (managed connector)** — connected. Used only to *narrate* a verdict; the gate decision itself never depends on an LLM. The connected OpenRouter connection currently has a **$0 prepaid balance**, so narration calls return `credits_exhausted`; the UI says so plainly and shows the gateway's answer verbatim instead of hiding it. (The owner deliberately runs this entry on the no-card Free plan; funding the narration credit was considered and declined.)
 - **Tavily** — adapter implemented (`/extract` for program pages). Falls back to a direct fetch when no Tavily connection is present.
 - Connector status is shown live on the home page. The gateway lists 57 providers for this Sprite's organisation — a listing is not a connection; only OpenRouter is connected.
 
@@ -67,7 +67,7 @@ Single Sprite, single dependency-free Node.js service (`server.js`, managed as a
 Public Sprite URL
   └─ Node service
        ├─ Definitional gate (deterministic signal analysis + pattern memory)
-       ├─ Gateway discovery → connector adapters (OpenRouter live, Tavily ready)
+       ├─ Gateway discovery → connector adapters (OpenRouter connected, Tavily ready)
        ├─ Program-page extraction (connector or direct fallback)
        └─ Persistent state on the Sprite disk: queue, verdict history, reports
 ```
