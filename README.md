@@ -34,7 +34,7 @@ How the gate reads text (v3):
 - **Word-boundary matching** — "undocumented" never matches "documented".
 - **Negation-aware** — a signal phrase inside a negated clause ("the PoC does *not* require impersonating any role") is not counted as that signal.
 - **Provenance-aware** — defect and reachability signals may only come from the observation; the documentation excerpt is the comparison baseline, never defect evidence (docs describing a working control cannot incriminate it).
-- **A PASS requires a spec baseline** — defect vocabulary alone, with no documentation excerpt and no explicit deviation claim, is `FLAG — NO SPEC BASELINE`. A bug is a failure to meet a specification; without the specification there is nothing to fail.
+- **A PASS requires a pertinent spec baseline** — defect vocabulary alone, or with an unrelated excerpt pasted in, is `FLAG — NO SPEC BASELINE`: the excerpt must share vocabulary with the observation, or the observation must carry an explicit deviation claim. A bug is a failure to meet a specification; without the specification there is nothing to fail.
 - **Pattern memory can demote** — every verdict is annotated with a **pattern memory** seeded from real, anonymised closures (known-issue matches, design choices, configuration observations); a strong known-issue pattern match with no spec excerpt demotes a PASS to FLAG.
 
 Every verdict is written to a downloadable Markdown triage report, and the program queue persists on the Sprite's disk between sessions.

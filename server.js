@@ -122,7 +122,7 @@ function phraseRe(p) {
   const body = p.split(/\s+/).map(escapeRe).join('\\s+');
   return new RegExp('\\b' + body + '(?![a-z0-9])', 'i');
 }
-const NEGATED = /\b(not|no|never|cannot|can't|cant|does not|doesn't|do not|don't|isn't|aren't|wasn't|weren't)\b/i;
+const NEGATED = /\b(not|no|never|nowhere|absent|cannot|can't|cant|does not|doesn't|do not|don't|isn't|aren't|wasn't|weren't)\b/i;
 function clausesOf(text) {
   return String(text || '').split(/[.;\n]+/).map((c) => c.trim()).filter(Boolean);
 }
@@ -165,10 +165,16 @@ function triage({ program, title, description, docs }) {
     documented: findSignals(text, SIGNALS.documented, { skipNegated: true }),
     privileged: findSignals(observation, SIGNALS.privileged, { skipNegated: true }),
     defect: findSignals(observation, SIGNALS.defect),
-    scope: findSignals(text, SIGNALS.scope),
+    scope: findSignals(text, SIGNALS.scope, { skipNegated: true }),
   };
   found.reachability = findSignals(observation, SIGNALS.reachability);
-  const hasBaseline = docsText.trim().length > 0 || found.defect.some((s) => DEVIATION.includes(s));
+  /* A baseline must be pertinent, not merely present: the excerpt must share
+   * vocabulary with the observation (or the observation must carry an
+   * explicit deviation claim), otherwise junk docs would re-enable stuffing. */
+  const obsTokens = tokens(observation);
+  const docTokens = tokens(docsText);
+  const overlap = [...docTokens].filter((t) => obsTokens.has(t)).length;
+  const hasBaseline = found.defect.some((s) => DEVIATION.includes(s)) || overlap >= 2;
   const reasons = [];
   let verdict, score;
 
@@ -191,7 +197,7 @@ function triage({ program, title, description, docs }) {
   } else if (found.defect.length >= 2) {
     verdict = 'FLAG — NO SPEC BASELINE';
     score = 45;
-    reasons.push(`Defect-sounding signals found (${found.defect.length}): ${found.defect.map((s) => `"${s}"`).join(', ')} — but no specification baseline was provided. A bug is a failure to meet a specification (ISO/IEC/IEEE 24765); without the spec text it supposedly deviates from, or an explicit deviation claim, defect vocabulary alone cannot PASS this gate. Paste the documentation excerpt.`);
+    reasons.push(`Defect-sounding signals found (${found.defect.length}): ${found.defect.map((s) => `"${s}"`).join(', ')} — but no pertinent specification baseline was provided. A bug is a failure to meet a specification (ISO/IEC/IEEE 24765); without the spec text it supposedly deviates from (an excerpt that shares no vocabulary with the observation does not count), or an explicit deviation claim, defect vocabulary alone cannot PASS this gate. Paste the documentation excerpt.`);
   } else if (found.defect.length === 1) {
     verdict = 'FLAG — NEEDS MORE EVIDENCE';
     score = 45;
@@ -328,10 +334,14 @@ async function fetchWithTimeout(url, opts = {}, ms = 10000) {
 function assertPublicUrl(raw) {
   const u = new URL(raw);
   if (!/^https?:$/.test(u.protocol)) throw new Error('only http/https URLs are fetched');
-  const h = u.hostname.toLowerCase();
+  /* Normalise before judging: URL.hostname keeps IPv6 brackets ("[::1]")
+   * and a trailing dot defeats naive localhost equality. */
+  const h = u.hostname.toLowerCase().replace(/^\[/, '').replace(/\]$/, '').replace(/\.$/, '');
   const priv = h === 'localhost' || h.endsWith('.local') || h === '::1' ||
+    h.startsWith('::ffff:') || /^fe[89ab]/.test(h) || /^f[cd]/.test(h) ||
     /^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) ||
-    /^172\.(1[6-9]|2\d|3[01])\./.test(h) || /^169\.254\./.test(h) || /^0\./.test(h);
+    /^172\.(1[6-9]|2\d|3[01])\./.test(h) || /^169\.254\./.test(h) || /^0\./.test(h) ||
+    /^(?:0x[0-9a-f]+|\d+)$/.test(h);
   if (priv) throw new Error('private, loopback, or link-local addresses are not fetched');
   return u.href;
 }
@@ -352,7 +362,8 @@ async function fetchProgram(url) {
     const content = body.results?.[0]?.raw_content || '';
     return { via: 'tavily connector', text: content.slice(0, 6000) };
   }
-  const r = await fetchWithTimeout(target, { headers: { 'User-Agent': 'QueueKeeper/1.0 (personal agent on a Fly.io Sprite)' } });
+  const r = await fetchWithTimeout(target, { headers: { 'User-Agent': 'QueueKeeper/1.0 (personal agent on a Fly.io Sprite)' }, redirect: 'manual' });
+  if (r.status >= 300 && r.status < 400) throw new Error(`redirect (HTTP ${r.status}) not followed — provide the final URL`);
   if (!r.ok) throw new Error(`fetch HTTP ${r.status}`);
   const html = await r.text();
   const text = html.replace(/<script[\s\S]*?<\/script>/g, ' ').replace(/<style[\s\S]*?<\/style>/g, ' ')
